@@ -1,56 +1,36 @@
-# 传输协议 v1
+# OrchardVR 显示器视频协议 v2
 
-Mac 发送端在 `127.0.0.1:47380` 监听 TCP。Quest 应用连 `127.0.0.1:47380`，经 `adb reverse tcp:47380 tcp:47380` 走 USB 到达 Mac。
+OrchardVR 菜单栏应用监听 `127.0.0.1:47380`。Mac 应用检测到已授权的 USB 设备后会检查并补齐端口映射。Quest 通过 `adb reverse tcp:47380 tcp:47380` 连接同一回环地址。控制面板用一条列表连接，每块打开的视频面板另用一条连接。每条连接同时最多订阅一块显示器。
 
-每块面板、以及窗口列表页，各自用一条连接。一条连接最多订阅一个窗口。
+每条消息为 `u32 length | u8 type | payload`。length 是 type 和 payload 的字节数。整数为大端序，JSON 为 UTF-8。
 
-## 消息格式
-
-```
-u32 length   // 之后 type + payload 的字节数
-u8  type
-payload
-```
-
-整数和浮点数一律大端序（network byte order）。JSON 为 UTF-8。
-
-## 发送端 → Quest
+## Mac → Quest
 
 | type | 名称 | payload |
 |---|---|---|
-| `0x01` | HELLO | JSON `{"version":1}`，连接建立后立即发送 |
-| `0x02` | WINDOWS | JSON 数组，见下。连接建立后紧随 HELLO 发送一次；之后窗口出现、消失、改名或改尺寸时再发完整列表 |
-| `0x03` | FRAME | `u32 windowId, u32 seq, u16 pixelWidth, u16 pixelHeight`，后接完整 PNG |
-| `0x04` | CLOSED | `u32 windowId`：订阅的窗口已关闭 |
+| `0x01` | HELLO | JSON `{"version":2}` |
+| `0x02` | DISPLAYS | JSON 数组，按 x 升序。连接时紧随 HELLO 发送，显示器增删、尺寸、排列等字段变化时重发完整列表 |
+| `0x03` | VIDEO_FORMAT | `u32 displayId, u16 pixelWidth, u16 pixelHeight`，后接 Annex-B 格式的 VPS、SPS、PPS |
+| `0x04` | VIDEO_FRAME | `u32 displayId, u32 seq, u64 captureMicros, u8 flags`，后接一个 Annex-B HEVC 访问单元。flags 的 bit 0 表示 IDR |
+| `0x05` | DISPLAY_GONE | `u32 displayId`，表示订阅的显示器已消失或订阅时已不存在 |
 
-WINDOWS 的元素：
+DISPLAYS 元素示例：
 
 ```json
-{"id": 1234, "app": "Terminal", "bundleId": "com.apple.Terminal",
- "title": "quest-windows — claude", "width": 1000, "height": 700, "scale": 2.0}
+{"id":49,"name":"OrchardVR 1","x":1920,"y":0,"width":1920,"height":1200,"scale":2,"pixelWidth":3840,"pixelHeight":2400,"virtual":true,"main":false}
 ```
 
-`id` 是 macOS 的 `CGWindowID`；`width`、`height` 是窗口的点（point）尺寸；`scale` 是窗口所在屏幕的 backing scale。
+id 为原始 CGDirectDisplayID。x、y、width、height 以点为单位，原点为 Quartz 全局坐标左上。scale 为 backing scale，pixelWidth、pixelHeight 为视频原生像素。virtual 表示本发送端进程创建的虚拟屏，main 表示 macOS 主显示器。seq 按显示器递增，在 u32 边界回绕。captureMicros 使用 Mac 的单调时钟，以微秒表示原始采集时间；重复编码同一画面时可相同。
 
-FRAME 只发给订阅了该窗口的连接，且只在窗口内容变化时发。`seq` 每个窗口单调递增。连接来不及接收时，发送端丢弃中间帧，只保留每个窗口的最新一帧，不排队积压。
-
-## Quest → 发送端
+## Quest → Mac
 
 | type | 名称 | payload |
 |---|---|---|
-| `0x10` | SUBSCRIBE | `u32 windowId`。再次发送即换订阅 |
-| `0x11` | POINTER | `u32 windowId, u8 action, u8 button, f32 x, f32 y` |
-| `0x12` | SCROLL | `u32 windowId, f32 x, f32 y, f32 dx, f32 dy` |
+| `0x10` | SUBSCRIBE | `u32 displayId`，建立或更换订阅 |
+| `0x11` | REQUEST_KEYFRAME | `u32 displayId`，请求当前订阅的下一个 IDR |
 
-- `x`、`y`：相对窗口内容的位置，`0..1`，原点左上。
-- `action`：`0` 按下，`1` 拖动，`2` 抬起。
-- `button`：`0` 左键，`1` 右键。
-- `dx`、`dy`：滚动量，单位为窗口的点。`dy > 0` 表示往下看更多内容（与触控板手指上推方向一致）。
+每次订阅和尺寸变化后，先发送 VIDEO_FORMAT，再发送 IDR。正在采集的显示器可立即用最近一次完整采集的像素编码 IDR；首次启动采集时使用第一张完整画面。解码器重建、出错或缺少参考帧时，接收端请求 IDR 并丢弃此前无法解码的 P 帧。
 
-## 发送端对输入的处理
+## 背压
 
-1. 收到 POINTER 按下：把该窗口提到最前并激活其应用，再在对应屏幕坐标注入鼠标按下。
-2. 拖动、抬起：在对应屏幕坐标注入拖动和抬起。
-3. SCROLL：把光标移到对应位置，注入像素单位的滚轮事件。
-
-键盘不经过本协议：实体键盘接在 Mac 上，窗口被点击获得焦点后直接接收输入。
+每条连接最多保留三帧待发送视频，含正在发送的一帧。超过上限会丢弃该连接尚未开始发送的视频及导致溢出的帧。已开始的消息发完后，先发控制消息，队列排空就用最新采集画面请求 IDR，再从 IDR 恢复该连接。控制消息按序优先发送，其他订阅者可继续使用同一编码器。

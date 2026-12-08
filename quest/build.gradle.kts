@@ -3,13 +3,13 @@ plugins {
 }
 
 android {
-    namespace = "dev.questwindows"
+    namespace = "dev.orchardvr"
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
     buildToolsVersion = "37.0.0"
     defaultConfig {
-        applicationId = "dev.questwindows"
+        applicationId = "dev.orchardvr"
         minSdk = 34
         targetSdk = 34
         versionCode = 2

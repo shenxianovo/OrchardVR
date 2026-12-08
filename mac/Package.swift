@@ -2,7 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "qw-sender",
+    name: "OrchardVR",
     platforms: [.macOS(.v15)],
-    targets: [.executableTarget(name: "qw-sender")]
+    targets: [
+        .target(name: "VirtualDisplay"),
+        .executableTarget(name: "OrchardVR", dependencies: ["VirtualDisplay"]),
+    ]
 )

@@ -10,7 +10,12 @@ final class Client {
     private var closed = false
     private var sending = false
     private var controls = [Data]()
-    private var pendingFrame: Data?
+    private var video = [Data]()
+    private var sendingVideo = false
+    private var needsFormat = true
+    private var waitingIDR = true
+    private var draining = false
+    private var recovering = false
 
     init(id: Int, connection: NWConnection, server: Server) {
         self.id = id
@@ -18,15 +23,15 @@ final class Client {
         self.server = server
     }
 
-    func start(windows: Data) {
+    func start(displays: Data) {
         connection.stateUpdateHandler = { [weak self] state in
             MainActor.assumeIsolated { [weak self] in
                 if case .failed(let error) = state { self?.close(error.localizedDescription) }
             }
         }
         connection.start(queue: .main)
-        control(packet(0x01, Data(#"{"version":1}"#.utf8)))
-        control(windows)
+        control(packet(0x01, Data(#"{"version":2}"#.utf8)))
+        control(displays)
         read(4, header: true)
     }
 
@@ -40,7 +45,7 @@ final class Client {
                 do {
                     if header {
                         let count = Int(data.uint32(at: 0))
-                        guard [5, 15, 21].contains(count) else { throw SenderError("Invalid message length \(count)") }
+                        guard count == 5 else { throw SenderError("Invalid message length \(count)") }
                         read(count, header: false)
                     } else {
                         try server?.receive(data, from: self)
@@ -53,33 +58,57 @@ final class Client {
     }
 
     func control(_ data: Data) {
-        // Only the latest list is needed between two ordered subscription/close events.
-        if data[4] == 0x02, controls.last?[4] == 0x02 {
-            controls[controls.count - 1] = data
-        } else { controls.append(data) }
+        controls.append(data)
         flush()
     }
 
-    @discardableResult func frame(_ data: Data) -> Bool {
-        let replaced = pendingFrame != nil
-        pendingFrame = data
-        flush()
-        return replaced
+    func resetVideo() {
+        video.removeAll()
+        needsFormat = true
+        waitingIDR = true
+        draining = false
+        recovering = false
     }
 
-    func clearFrame() { pendingFrame = nil }
+    // A missing reference invalidates the entire queued GOP for this peer.
+    func frame(_ data: Data, format: Data?) -> Int {
+        if draining { return 1 }
+        if video.count + (sendingVideo ? 1 : 0) >= 3 {
+            let dropped = video.count + 1
+            video.removeAll()
+            draining = true
+            recovering = true
+            waitingIDR = true
+            return dropped
+        }
+        if waitingIDR {
+            guard let format else { return recovering ? 1 : 0 }
+            if needsFormat { controls.append(format); needsFormat = false }
+            waitingIDR = false
+            recovering = false
+        }
+        video.append(data)
+        flush()
+        return 0
+    }
 
     private func flush() {
         guard !sending, !closed else { return }
         let next: Data
         if !controls.isEmpty { next = controls.removeFirst() }
-        else if let frame = pendingFrame { next = frame; pendingFrame = nil }
+        else if !video.isEmpty { next = video.removeFirst(); sendingVideo = true }
+        else if draining {
+            draining = false
+            if let subscription { server?.requestIDR(subscription) }
+            return
+        }
         else { return }
         sending = true
         connection.send(content: next, completion: .contentProcessed { [weak self] error in
             MainActor.assumeIsolated { [weak self] in
                 guard let self, !closed else { return }
                 if let error { close(error.localizedDescription); return }
+                sendingVideo = false
                 sending = false
                 flush()
             }
@@ -89,7 +118,7 @@ final class Client {
     func close(_ reason: String) {
         guard !closed else { return }
         closed = true
-        pendingFrame = nil
+        video.removeAll()
         controls.removeAll()
         connection.cancel()
         server?.disconnected(self, reason: reason)

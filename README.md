@@ -1,68 +1,54 @@
-# quest-windows
+# OrchardVR
 
-把电脑上的窗口一个个搬进 Quest 3，戴着头显操作电脑：Quest 上是一个沉浸式工作空间，每个窗口一块面板，经 USB 有线传输。主要场景是同时开几个 Agent 对话（Claude Code、Codex、Antigravity、Chrome）写代码。
+在 Quest 3 里把 Mac 的每块显示器放在一块可抓取的曲面面板上。实体键盘和鼠标接在 Mac 上。鼠标跨屏、输入法候选框、菜单和光标都随桌面一起显示。
 
-## 需求
+## 视频链路
 
-| # | 需求 |
+```text
+Mac mini                                       USB                  Quest 3
+系统显示器 ─┐
+           ├─ ScreenCaptureKit → VideoToolbox ── adb reverse ──→ MediaCodec → 面板 Surface → 合成器
+虚拟显示器 ─┘       每块已订阅的显示器一条 HEVC 流                     每块可见显示器一个解码器
+```
+
+列表连接跟踪 macOS 的显示器排列。新显示器自动开面板，控制面板可以隐藏、重新显示和切换透视。视频采用原生像素、HEVC Main 8-bit 4:2:0、BT.709 全范围，目标 40 Mbit/s，采集上限 60 fps。每块面板每个 Mac 点占 1.4 mm，在半径 1.6 m 的圆柱上按桌面横坐标从左向右排列。
+
+## 运行
+
+1. 在仓库根目录运行 `scripts/build-mac-app.sh`，然后用 `open ~/Applications/OrchardVR.app` 启动菜单栏应用。脚本用本机的 `Orisumi Development` 身份签名。
+2. 首次启动时，在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许 OrchardVR 录屏。如果系统要求重新打开应用，按提示操作。
+3. 用 USB 接上 Quest 3，在头显上允许 USB 调试并进入 Horizon 主界面。Mac 应用每 3 秒检查 adb 和端口映射，缺少映射时自动建立。
+4. 首次使用先安装 Quest 应用，之后直接在头显中打开 OrchardVR。两端一并构建、安装并打开可运行 `scripts/demo.sh`。[Quest 安装步骤](quest/README.md)
+
+菜单显示 Quest 的连接状态和每块已订阅显示器的编码帧率。默认创建两块 1920×1200 点的 2× HiDPI 虚拟屏，可选 0–3 块，数量与各屏分辨率会保存。修改分辨率会在原屏上切换，减少数量从末尾移除。断开 Quest 后虚拟屏继续保留，退出 Mac 应用才会释放。菜单中可以开启登录时启动。
+
+macOS 有时会在虚拟屏释放后保留其离线身份，占住同一厂商、产品和序列号。OrchardVR 优先复用原序列号以保留排列。创建返回空值时，应用递增保存的 generation，以 `generation × 16 + 屏号` 重新分配序列号，最多重试 5 次。看到菜单的身份更换提示后，可在「系统设置 → 显示器」重新排列受影响的屏幕。
+
+| 观察项 | 命令 |
 |---|---|
-| 1 | 在 VR 里操作 Mac 和 Windows。手柄和手势射线能点，实体键盘能打字（含中文输入法） |
-| 2 | 按窗口拆成独立面板 |
-| 3 | 面板在空间里自由摆放，可以互相重叠 |
-| 4 | 沉浸式：空间里只有工作窗口，没有系统窗口框；面板可调大小、远近、弯曲；背景可切换（摄像头透视、图片） |
+| 显示器 ID 与布局 | `python3 mac/Tools/check_sender.py` |
+| 订阅与录制 | `python3 mac/Tools/check_sender.py --display ID --seconds 10 --save desktop.h265` |
+| Mac 日志 | `log stream --predicate 'subsystem == "dev.orchardvr.mac"'` |
+| Quest 解码统计 | `adb logcat -s OrchardVR:I` |
 
-不做：在 VRChat 等别的沉浸式应用里显示面板。要这个功能得走 SteamVR 叠加层 + ALVR，代价是整帧视频压缩让文字变糊。
+## 验证重点
 
-## 架构
+| 风险 | 观察方式 |
+|---|---|
+| 多块高分屏同时使用硬件编解码器，资源及延迟随场景变化 | 对照每块屏的编码耗时、背压丢帧、解码耗时和输出数 |
+| 4:2:0 色度抽样影响彩色小字，光标延迟影响指向 | 戴头显查看编辑器内的彩色文字，移动实体鼠标跨屏 |
+| 虚拟显示器依赖私有 CoreGraphics 接口 | 升级 macOS 后检查两块虚拟屏的创建、HiDPI 尺寸和退出时移除 |
 
-```
-Mac（发送端）                              Quest 3（接收端）
-  按应用采集窗口 ──画面──▶ USB（adb reverse）──▶ 每个窗口一块合成器层面板
-  提窗口到前台、注入点击 ◀──输入── USB ◀── 射线点在哪块面板、哪个坐标
-```
+## 已知问题
 
-1. 点击：Quest 把「窗口 W 的 (x, y) 被点了」发给 Mac；Mac 把 W 提到最前，在对应屏幕坐标注入点击。
-2. 键盘：实体键盘直接接 Mac。点击让 W 获得焦点后，打字和输入法都由 Mac 自己处理，Quest 不转发按键。
+2026-12-08 在本机（macOS 27.2，Mac mini M6，OrchardScreen 远程会话在线）实测：
 
-## 已定的参数
-
-| 项 | 取值 | 依据 |
+| 问题 | 现象 | 状态 |
 |---|---|---|
-| 面板文字大小 | 相当于 2560×1600 屏上 VS Code 14 号字、250% 缩放；默认大小的面板约容纳 1024×640 逻辑像素，约 120 列 × 33 行 | 2026-12-07 在 Quest 3 默认面板里对比 150%–300% 五档，250% 起读着舒服 |
-| Quest 端形态 | 沉浸式应用（Meta Spatial SDK 0.15.0），每个窗口一块合成器层面板 | 2026-12-08 先做了 Horizon 系统 2D 面板版，系统窗口框占地方、不能弯曲、背景不能换；沉浸式版实测文字清晰度、曲面、透视、点击和抓取都可以 |
-| 面板物理尺寸 | 每个 Mac 点 1.4 mm，1.6 m 远（约每度 22 点） | 由上一行的 250% 缩放换算，2026-12-08 在沉浸式版实测可以 |
-| 首个发送端 | Mac（Agent 都跑在 Mac 上） | Windows 之后作为第二个发送端经网络接入 |
-| 首个输入方式 | 射线点击 | 实体鼠标在面板间移动（软件 KVM 式截获，或蓝牙鼠标直连 Quest）放到之后 |
+| 同时只能有一块虚拟屏在线 | 同进程或不同进程建第二块，先建的一块 `CGDisplayIsOnline` 变 0；对它重新 `apply` 设置会回来，另一块又下线。显示器重配（如 OrchardScreen 改分辨率）也会把虚拟屏挤下线 | 原因未查清：可能是 OrchardScreen 用的屏幕共享虚拟屏占位，或芯片的显示器数量上限。候选做法：断开 OrchardScreen 复测；一块超宽虚拟屏在 VR 里切成多块面板；只用一块并在下线后自动恢复 |
+| 虚拟屏身份被占住 | 某个厂商/产品/序列号建过一次，进程退出后仍作为离线显示器保留，同身份再建返回 nil | 应用用 `generation × 16 + 序号` 作序列号，失败时 generation 递增；代价是 macOS 记不住排列。重启能否清除未验证 |
+| 文字发虚 | 戴头显看文字不够清楚 | 原因未分：4:2:0 色度、低延迟码率控制下静止帧的量化、视频面板缩小时无 mipmap（约每度 40 像素铺到头显约每度 25 像素）三者都可能 |
+| 编码偏慢 | 平均每帧 20–30 ms，最大约 110 ms | 未处理 |
+| 视频面板拖不动 | 手柄侧键抓不住显示器面板（控制面板能抓） | 已给曲面屏加 `IsdkCurvedPanel`，平面、曲面能否抓取待实测 |
 
-## 待验证的风险
-
-| 风险 | 验证方式 |
-|---|---|
-| 弹出菜单、右键菜单、输入法候选框是独立窗口，按窗口采集可能抓不到 | 首个原型的验收项：在面板里打开右键菜单、用中文输入法打字，看候选框是否出现 |
-| Mac mini 没接显示器，唯一的屏幕是 OrchardScreen 会话建的虚拟屏；会话一断，窗口就没有屏幕可待 | 断开 OrchardScreen 后看窗口还能不能采集。不能的话，发送端自己建虚拟显示器（`CGVirtualDisplay`），或接 HDMI 假负载 |
-
-## 运行 demo
-
-Quest 用 USB 插 Mac，进入 Horizon 主界面后，在 Mac 上执行：
-
-```sh
-scripts/demo.sh
-```
-
-它会构建两端、安装 APK、建立 `adb reverse tcp:47380 tcp:47380`、在头显里打开 Quest Windows，然后在前台运行发送端（Ctrl-C 结束）。在列表里点窗口即开出对应面板。
-
-| 目录 | 内容 |
-|---|---|
-| `mac/` | 发送端 `qw-sender`（Swift，ScreenCaptureKit），`--list` 列窗口，`--snapshot` 抓单帧；`Tools/check_sender.py` 是协议测试客户端 |
-| `quest/` | Quest 沉浸式应用（Kotlin，Meta Spatial SDK）；面板、操作和参数见 `quest/README.md`；`tools/fake_sender.py` 是假发送端，联调步骤也在那里 |
-| `docs/protocol.md` | 两端之间的协议 |
-
-点击注入需要发送端所在的终端应用拥有「辅助功能」权限；没有权限时点击和滚动只会记日志，不生效。
-
-## 开发环境
-
-| 用途 | 工具 |
-|---|---|
-| Mac 发送端构建 | Xcode 27 / Swift 6 |
-| Quest 应用构建 | JDK 27（brew `openjdk`）、Android 命令行 SDK（brew `android-commandlinetools`，已装 platform 37.2、build-tools 37.0.0）、Gradle Wrapper 9.9.3、AGP 9.5.3。Gradle 经 `~/.gradle/gradle.properties` 走本机代理 `127.0.0.1:17897` |
-| 安装与调试 | adb（brew `android-platform-tools`），Quest 用 USB 插 Mac mini |
+Mac 使用 Swift 6 和 ScreenCaptureKit。Quest 使用 Meta Spatial SDK 0.15.0、Homebrew JDK、Android SDK 37.2 和 Gradle Wrapper。两端协议及头显操作分别见 [协议 v2](docs/protocol.md) 和 [Quest 接收端](quest/README.md)。

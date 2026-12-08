@@ -1,4 +1,7 @@
 import Foundation
+import OSLog
+
+private let logger = Logger(subsystem: "dev.orchardvr.mac", category: "sender")
 
 struct SenderError: Error, CustomStringConvertible {
     let description: String
@@ -7,6 +10,7 @@ struct SenderError: Error, CustomStringConvertible {
 
 func log(_ message: String) {
     let line = message.components(separatedBy: .newlines).joined(separator: " ")
+    logger.notice("\(line, privacy: .public)")
     FileHandle.standardError.write(Data((line + "\n").utf8))
 }
 
@@ -18,8 +22,6 @@ extension Data {
     func uint32(at offset: Int) -> UInt32 {
         withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian }
     }
-
-    func float(at offset: Int) -> Float { Float(bitPattern: uint32(at: offset)) }
 }
 
 func packet(_ type: UInt8, _ payload: Data) -> Data {
@@ -28,23 +30,4 @@ func packet(_ type: UInt8, _ payload: Data) -> Data {
     data.append(type)
     data.append(payload)
     return data
-}
-
-struct EncodedFrame: Sendable {
-    let width: UInt16
-    let height: UInt16
-    let png: Data
-    let milliseconds: Double
-
-    func packet(window: UInt32, seq: UInt32) -> Data {
-        var data = Data(capacity: 17 + png.count)
-        data.put(UInt32(13 + png.count))
-        data.append(0x03)
-        data.put(window)
-        data.put(seq)
-        data.put(width)
-        data.put(height)
-        data.append(png)
-        return data
-    }
 }
