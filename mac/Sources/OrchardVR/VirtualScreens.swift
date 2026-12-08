@@ -71,7 +71,7 @@ final class VirtualScreens {
             active.append(screen)
         }
         defaults.set(count, forKey: "displayCount")
-        logOnlineChanges()
+        refreshOnline()
     }
 
     private func create(number: Int) throws -> VirtualScreen {
@@ -90,15 +90,28 @@ final class VirtualScreens {
         throw SenderError("无法创建第 \(number) 块虚拟屏（已重试 5 次）")
     }
 
-    func logOnlineChanges() {
+    /// 屏幕共享高性能会话连上时，macOS 把所有虚拟屏挤下线，会话期间只容得下一块。
+    /// 全部下线时重新设置第一块让它回来；会话断开后 macOS 自己恢复其余的屏。
+    /// 返回从下线变回在线的屏。
+    @discardableResult
+    func refreshOnline() -> [CGDirectDisplayID] {
+        if let first = active.first, active.allSatisfy({ CGDisplayIsOnline($0.id) == 0 }) {
+            do {
+                try first.apply(resolution(at: 0))
+                log("virtual_display_recovered id=\(first.id)")
+            } catch { log("virtual_display_recover_failed id=\(first.id) \(error)") }
+        }
         var online = [UInt32: Bool]()
+        var returned = [CGDirectDisplayID]()
         for screen in active {
             let value = CGDisplayIsOnline(screen.id) != 0
             online[screen.id] = value
             if lastOnline[screen.id] != value {
                 log("virtual_display_status id=\(screen.id) serial=\(screen.serial) online=\(value)")
             }
+            if lastOnline[screen.id] == false && value { returned.append(screen.id) }
         }
         lastOnline = online
+        return returned
     }
 }

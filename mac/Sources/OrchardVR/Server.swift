@@ -11,6 +11,7 @@ final class Server {
     private var list = [DisplayInfo]()
     private var displaysPacket = packet(0x02, Data("[]".utf8))
     private var captures = [UInt32: Capture]()
+    private var stale = Set<UInt32>()
     private var generations = [UInt32: UUID]()
     private var sequences = [UInt32: UInt32]()
     private var workers = [UInt32: Task<Void, Never>]()
@@ -94,6 +95,19 @@ final class Server {
         sequences = sequences.filter { displays[$0.key] != nil }
     }
 
+    /// 虚拟屏被挤下线再回来后，原采集流要么停在下线时采到的画面（头显里看到的是主屏内容）、
+    /// 桌面静止时不再出新帧，要么已因采集源消失而停止；都换一条新流，第一帧强制为关键帧。
+    func restartCapture(_ id: UInt32) {
+        log("capture_restart display=\(id)")
+        if captures[id] != nil { stale.insert(id) }
+        reconcile(id)
+    }
+
+    private func ownScreen(_ id: UInt32) -> Bool { screens.active.contains { $0.id == id } }
+
+    /// 被挤下线的自家虚拟屏：保留订阅，不建采集流，回来时由 restartCapture 建。
+    private func parked(_ id: UInt32) -> Bool { CGDisplayIsOnline(id) == 0 && ownScreen(id) }
+
     private func matchesSize(_ capture: Capture) -> Bool {
         let current = displays[capture.info.id]?.info
         return current?.pixelWidth == capture.info.pixelWidth && current?.pixelHeight == capture.info.pixelHeight
@@ -123,6 +137,7 @@ final class Server {
     }
 
     private func displayGone(_ id: UInt32, _ client: Client) {
+        log("display_gone display=\(id) client=\(client.id)")
         var payload = Data()
         payload.put(id)
         client.resetVideo()
@@ -150,13 +165,14 @@ final class Server {
         while true {
             let wanted = !stopping && clients.values.contains { $0.subscription == id }
             if let old = captures[id] {
-                if wanted && matchesSize(old) { return }
+                if wanted && matchesSize(old) && !stale.contains(id) { return }
                 captures.removeValue(forKey: id)
+                stale.remove(id)
                 generations.removeValue(forKey: id)
                 await old.stop()
                 continue
             }
-            guard wanted, let display = displays[id] else { return }
+            guard wanted, let display = displays[id], !parked(id) else { return }
             let generation = UUID()
             do {
                 let capture = try Capture(display: display) { [weak self] result in
@@ -180,6 +196,12 @@ final class Server {
     private func captureFailed(_ id: UInt32, _ error: Error) {
         let ns = error as NSError
         if ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.Code.noCaptureSource.rawValue {
+            if ownScreen(id) {
+                log("capture_source_lost display=\(id) online=\(CGDisplayIsOnline(id) != 0)")
+                if captures[id] != nil { stale.insert(id) }
+                Task { self.reconcile(id) }
+                return
+            }
             for client in clients.values where client.subscription == id { displayGone(id, client) }
             // Failure may be reported inside the lifecycle worker itself.
             Task { self.reconcile(id) }

@@ -60,7 +60,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                         try await service.start { [weak self] error in self?.serverFailed(error) }
                     } catch { serverFailed(error) }
                 }
-                screens.logOnlineChanges()
+                for id in screens.refreshOnline() { server?.restartCapture(id) }
                 rates = server?.sampleRates() ?? []
                 updateStatus()
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
