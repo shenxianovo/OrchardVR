@@ -1,0 +1,11 @@
+.DS_Store
+# Swift
+mac/.build/
+mac/.swiftpm/
+# Android / Gradle
+quest/.gradle/
+quest/build/
+quest/app/build/
+quest/local.properties
+.kotlin/
+*.apk
