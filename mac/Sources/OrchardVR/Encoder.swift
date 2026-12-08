@@ -78,11 +78,17 @@ struct EncodedFrame: Sendable {
 // Called on the associated capture's serial sample queue. VT delivers compressed samples in decode order.
 final class Encoder {
     private let session: VTCompressionSession
+    // HEVC codes 16-pixel blocks. ScreenCaptureKit buffers carry no padding, and VideoToolbox pads such
+    // input itself on a slow path: 3412x2132 at 60 fps took 90-140 ms per frame instead of about 25 ms.
+    // A GPU copy into the encoder's own padded buffers takes about 3 ms.
+    private let padding: (pool: CVPixelBufferPool, transfer: VTPixelTransferSession)?
 
     init(_ info: DisplayInfo) throws {
         let spec = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
                     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
-        let source = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+        let source: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                       kCVPixelBufferWidthKey: info.pixelWidth,
+                                       kCVPixelBufferHeightKey: info.pixelHeight]
         var created: VTCompressionSession?
         try check(VTCompressionSessionCreate(allocator: nil, width: Int32(info.pixelWidth),
             height: Int32(info.pixelHeight), codecType: kCMVideoCodecType_HEVC,
@@ -107,16 +113,42 @@ final class Encoder {
             try check(VTSessionSetProperty(session, key: key, value: value as CFTypeRef), "\(key)")
         }
         try check(VTCompressionSessionPrepareToEncodeFrames(session), "Prepare HEVC encoder")
+        if info.pixelWidth % 16 == 0 && info.pixelHeight % 16 == 0 {
+            padding = nil
+        } else {
+            guard let pool = VTCompressionSessionGetPixelBufferPool(session) else {
+                throw SenderError("Missing HEVC encoder buffer pool")
+            }
+            var transfer: VTPixelTransferSession?
+            try check(VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer),
+                      "Create pixel transfer")
+            guard let transfer else { throw SenderError("Missing pixel transfer") }
+            padding = (pool, transfer)
+        }
         // Low-latency sessions do not report UsingHardwareAcceleratedVideoEncoder; creation already
         // failed above unless the required hardware encoder was available.
-        log("encoder display=\(info.id) pixels=\(info.pixelWidth)x\(info.pixelHeight) hardware=required")
+        log("encoder display=\(info.id) pixels=\(info.pixelWidth)x\(info.pixelHeight) hardware=required padded=\(padding != nil)")
     }
 
-    deinit { VTCompressionSessionInvalidate(session) }
+    deinit {
+        VTCompressionSessionInvalidate(session)
+        if let padding { VTPixelTransferSessionInvalidate(padding.transfer) }
+    }
 
     func encode(_ buffer: CVPixelBuffer, captureMicros: UInt64, force: Bool,
                 deliver: @escaping @Sendable (Result<EncodedFrame, Error>) -> Void) {
         let start = DispatchTime.now().uptimeNanoseconds
+        var buffer = buffer
+        if let padding {
+            var padded: CVPixelBuffer?
+            let status = CVPixelBufferPoolCreatePixelBuffer(nil, padding.pool, &padded)
+            guard status == kCVReturnSuccess, let padded else {
+                return deliver(.failure(SenderError("Padded buffer status=\(status)")))
+            }
+            let copied = VTPixelTransferSessionTransferImage(padding.transfer, from: buffer, to: padded)
+            guard copied == noErr else { return deliver(.failure(SenderError("Pad frame status=\(copied)"))) }
+            buffer = padded
+        }
         let pts = CMTime(value: Int64(start), timescale: 1_000_000_000)
         let options = force ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts,
