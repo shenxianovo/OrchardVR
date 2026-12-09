@@ -14,7 +14,8 @@ actor ADB {
                 $0.split(whereSeparator: \.isWhitespace)
             }.filter { $0.count >= 2 && $0[1] == "device" }
             let quest = devices.first { $0.contains { $0.lowercased().contains("quest") } }
-            guard let device = (quest ?? devices.first)?.first else { return "未检测到 Quest" }
+            // Only a Quest gets the reverse mapping: any app on another device could read the desktop through it.
+            guard let device = quest?.first else { return "未检测到 Quest" }
             let target = ["-s", String(device), "reverse"]
             let mappings = try run(executable, target + ["--list"])
             if !mappings.split(separator: "\n").contains(where: {

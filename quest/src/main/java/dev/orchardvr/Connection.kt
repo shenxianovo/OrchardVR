@@ -71,6 +71,9 @@ internal class Connection(
             while (!closed) {
                 if (message is Message.Displays) Log.i("OrchardVR", "DISPLAYS $name count=${message.list.size}")
                 onMessage(message)
+                // The Mac dropped the subscription. Reconnecting subscribes again, so video resumes
+                // once the display or its capture is back; the panel closes if the display leaves the list.
+                if (message is Message.Gone && message.id == displayId) throw IOException("display gone")
                 message = Protocol.read(input)
             }
         } finally {

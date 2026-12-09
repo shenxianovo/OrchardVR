@@ -70,7 +70,8 @@ final class Server {
         polling = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                do { try await refresh() } catch { onFailure(error); return }
+                // Enumeration can fail while macOS reconfigures displays; the next poll retries.
+                do { try await refresh() } catch { log("display_refresh_error error=\(error)") }
             }
         }
     }
@@ -195,20 +196,18 @@ final class Server {
 
     private func captureFailed(_ id: UInt32, _ error: Error) {
         let ns = error as NSError
-        if ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.Code.noCaptureSource.rawValue {
-            if ownScreen(id) {
-                log("capture_source_lost display=\(id) online=\(CGDisplayIsOnline(id) != 0)")
-                if captures[id] != nil { stale.insert(id) }
-                Task { self.reconcile(id) }
-                return
-            }
-            for client in clients.values where client.subscription == id { displayGone(id, client) }
-            // Failure may be reported inside the lifecycle worker itself.
+        let lost = ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.Code.noCaptureSource.rawValue
+        if lost && ownScreen(id) {
+            log("capture_source_lost display=\(id) online=\(CGDisplayIsOnline(id) != 0)")
+            if captures[id] != nil { stale.insert(id) }
             Task { self.reconcile(id) }
-        } else {
-            log("capture_error display=\(id) error=\(error)")
-            onFailure?(error)
+            return
         }
+        // A capture or encoder failure ends only this display's video. Its panels reconnect and resubscribe.
+        if !lost { log("capture_error display=\(id) error=\(error)") }
+        for client in clients.values where client.subscription == id { displayGone(id, client) }
+        // Failure may be reported inside the lifecycle worker itself.
+        Task { self.reconcile(id) }
     }
 
     private func publish(_ frame: EncodedFrame, capture: Capture) {

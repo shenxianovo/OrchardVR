@@ -12,7 +12,7 @@ OrchardVR 菜单栏应用监听 `127.0.0.1:47380`。Mac 应用检测到已授权
 | `0x02` | DISPLAYS | JSON 数组，按 x 升序。连接时紧随 HELLO 发送，显示器增删、尺寸、排列等字段变化时重发完整列表 |
 | `0x03` | VIDEO_FORMAT | `u32 displayId, u16 pixelWidth, u16 pixelHeight`，后接 Annex-B 格式的 VPS、SPS、PPS |
 | `0x04` | VIDEO_FRAME | `u32 displayId, u32 seq, u64 captureMicros, u8 flags`，后接一个 Annex-B HEVC 访问单元。flags 的 bit 0 表示 IDR |
-| `0x05` | DISPLAY_GONE | `u32 displayId`，表示订阅的显示器已消失或订阅时已不存在 |
+| `0x05` | DISPLAY_GONE | `u32 displayId`，表示订阅的显示器已消失、采集或编码失败，或订阅时已不存在。Mac 随即取消该订阅；Quest 断开这条视频连接，重连后重新订阅 |
 
 DISPLAYS 元素示例：
 

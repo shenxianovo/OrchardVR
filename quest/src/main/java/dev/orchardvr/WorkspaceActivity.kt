@@ -40,10 +40,10 @@ class WorkspaceActivity : AppSystemActivity() {
     private var displays = emptyList<MacDisplay>()
     private var nextPanelId = 0x51571000
     private var sceneReady = false
-    private var stopping = false
+    private var stopping = true
     private var passthrough = false
     private var status = "正在连接 Mac…"
-    private lateinit var list: Connection
+    private var list: Connection? = null
     private lateinit var layout: Layout
     private var rows: LinearLayout? = null
     private var listStatus: TextView? = null
@@ -67,6 +67,13 @@ class WorkspaceActivity : AppSystemActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         layout = Layout(this)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!stopping) return
+        stopping = false
+        status = "正在连接 Mac…"
         list = Connection(null, { message ->
             if (message is Message.Displays) runOnUiThread {
                 if (!stopping) {
@@ -82,10 +89,34 @@ class WorkspaceActivity : AppSystemActivity() {
                 displays = emptyList()
                 arrange()
             }
-        } })
-        list.start()
+        } }).also { it.start() }
         timer.postDelayed(stats, 5000)
         timer.postDelayed(saver, 2000)
+    }
+
+    // In the background the Mac would keep encoding and the panels decoding for no one.
+    override fun onStop() {
+        release()
+        super.onStop()
+    }
+
+    // A finishing activity may lose its scene before onStop, so save the panels while they still exist.
+    override fun onPause() {
+        if (isFinishing) release()
+        super.onPause()
+    }
+
+    private fun release() {
+        if (stopping) return
+        stopping = true
+        timer.removeCallbacks(stats)
+        timer.removeCallbacks(saver)
+        list?.close()
+        list = null
+        sessions.values.forEach { it.save(); it.close() }
+        sessions.clear()
+        displays = emptyList()
+        updateControls()
     }
 
     override fun onSceneReady() {
@@ -186,6 +217,7 @@ class WorkspaceActivity : AppSystemActivity() {
             val next = desired[id]
             if (next == null || !panel.matchesDimensions(next)) {
                 sessions.remove(id)
+                panel.save()
                 panel.close()
             }
         }
@@ -305,12 +337,7 @@ class WorkspaceActivity : AppSystemActivity() {
     }
 
     override fun onDestroy() {
-        stopping = true
-        timer.removeCallbacks(stats)
-        timer.removeCallbacks(saver)
-        list.close()
-        sessions.values.forEach { it.save(); it.close() }
-        sessions.clear()
+        release()
         super.onDestroy()
     }
 }
